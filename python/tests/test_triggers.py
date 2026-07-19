@@ -1584,3 +1584,79 @@ class TestTriggerSubscriptionParsing:
         assert len(truncated) < len(long)
         assert truncated.startswith("y" * _MAX_LOGGED_FRAME_CHARS)
         assert str(len(long)) in truncated
+
+    @staticmethod
+    def _chunk(event_id, index, chunk, final=False):
+        return json.dumps(
+            {"id": event_id, "index": index, "chunk": chunk, "final": final}
+        )
+
+    def test_handle_chunked_events_reassembles_in_order(self, subscription):
+        """Out-of-order chunks are reassembled by index into the full payload."""
+        with patch.object(subscription, "_handle_event") as handle:
+            subscription._handle_chunked_events(self._chunk("e1", 1, "world"))
+            subscription._handle_chunked_events(
+                self._chunk("e1", 0, "hello ", final=True)
+            )
+
+        handle.assert_called_once_with(event="hello world")
+
+    def test_handle_chunked_events_malformed_frame_does_not_raise(self, subscription):
+        """A non-JSON or schema-mismatched frame is skipped, not raised.
+
+        Guards the broadened ``except`` in _handle_chunked_events: a single bad
+        frame must not propagate into pysher's dispatch loop and tear down the
+        subscription (the same contract _parse_payload upholds).
+        """
+        with patch.object(subscription, "_handle_event") as handle:
+            # Non-JSON
+            subscription._handle_chunked_events("not-json")
+            # JSON but missing required keys
+            subscription._handle_chunked_events(json.dumps({"id": "e1"}))
+            # JSON with wrong value types
+            subscription._handle_chunked_events(
+                json.dumps({"id": "e1", "index": "x", "chunk": 1, "final": "no"})
+            )
+
+        handle.assert_not_called()
+        # Nothing was buffered for the bad frames.
+        assert subscription._chunks == {}
+
+    def test_handle_chunked_events_discards_gapped_sequence(self, subscription):
+        """A `final` frame with a missing middle chunk is dropped, not silently truncated.
+
+        `final` only marks the last chunk the server sent; it does not guarantee
+        every earlier chunk arrived. Reassembling a gapped sequence would produce
+        a corrupted payload, so the incomplete sequence is discarded instead.
+        """
+        with patch.object(subscription, "_handle_event") as handle:
+            # Chunks 0 and 2 arrive; chunk 1 is dropped in transit.
+            subscription._handle_chunked_events(self._chunk("e1", 0, "hello "))
+            subscription._handle_chunked_events(
+                self._chunk("e1", 2, "world", final=True)
+            )
+
+        handle.assert_not_called()
+        # The incomplete sequence was popped, not left behind to leak.
+        assert "e1" not in subscription._chunks
+
+    def test_handle_chunked_events_caps_pending_sequences(self, subscription):
+        """A dropped `final` frame must not leak partial chunks forever.
+
+        Once the in-flight cap is reached, admitting a new sequence evicts the
+        oldest pending one so memory stays bounded.
+        """
+        from composio.core.models.triggers import _MAX_PENDING_CHUNKED_EVENTS
+
+        # Fill the buffer up to the cap with sequences that never receive a
+        # `final` frame (simulating a server-side drop / restart).
+        for i in range(_MAX_PENDING_CHUNKED_EVENTS):
+            subscription._handle_chunked_events(self._chunk(f"e{i}", 0, f"c{i}"))
+
+        assert len(subscription._chunks) == _MAX_PENDING_CHUNKED_EVENTS
+
+        # One more new sequence must evict the oldest (e0) to stay at the cap.
+        subscription._handle_chunked_events(self._chunk("new-seq", 0, "first chunk"))
+        assert len(subscription._chunks) == _MAX_PENDING_CHUNKED_EVENTS
+        assert "e0" not in subscription._chunks
+        assert "new-seq" in subscription._chunks

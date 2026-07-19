@@ -451,6 +451,12 @@ TriggerCallback = t.Callable[[TriggerEvent], None]
 # never logged in full — only a bounded preview when it fails to parse.
 _MAX_LOGGED_FRAME_CHARS = 512
 
+# Upper bound on the number of partially-reassembled chunked trigger sequences
+# kept in memory at once. Each pending sequence is keyed by event id and only
+# freed when its ``final`` chunk arrives; a dropped ``final`` frame would
+# otherwise leak the partial chunks for the life of the subscription.
+_MAX_PENDING_CHUNKED_EVENTS = 256
+
 
 def _truncate_frame(event: str) -> str:
     """Return a bounded preview of a raw frame for safe logging."""
@@ -667,15 +673,60 @@ class TriggerSubscription(Resource):
             return None
 
     def _handle_chunked_events(self, event: str) -> None:
-        """Handle chunked events."""
-        data = _ChunkedTriggerEventData(**json.loads(event))  # type: ignore
-        if data["id"] not in self._chunks:
-            self._chunks[data["id"]] = {}
+        """Reassemble and dispatch a chunked trigger frame.
 
-        self._chunks[data["id"]][data["index"]] = data["chunk"]
+        A single malformed frame must never propagate into pysher's dispatch
+        loop (which calls callbacks with no try/except) and tear down the
+        subscription, matching the contract ``_parse_payload`` already upholds.
+        """
+        try:
+            data = _ChunkedTriggerEventData(**json.loads(event))  # type: ignore
+            # _ChunkedTriggerEventData is a TypedDict, which doesn't validate
+            # required keys at construction — a missing key only blows up later
+            # on access. Validate the full schema here so a malformed frame is
+            # caught before any state mutation.
+            event_id = data["id"]
+            _ = data["index"]
+            _ = data["chunk"]
+            _ = data["final"]
+        except Exception as e:
+            self.logger.warning(
+                f"Error decoding chunked trigger frame: {e}\n"
+                f"frame: {_truncate_frame(event)}"
+            )
+            return
+
+        if event_id not in self._chunks:
+            # Cap the number of in-flight chunked sequences. If the ``final``
+            # frame for a sequence is dropped (network blip, server restart),
+            # its partial chunks would otherwise linger here forever. Drop the
+            # oldest pending sequence before we admit a new one.
+            if len(self._chunks) >= _MAX_PENDING_CHUNKED_EVENTS:
+                oldest = next(iter(self._chunks))
+                self.logger.warning(
+                    f"Dropping unfinished chunked trigger sequence "
+                    f"'{oldest}' ({len(self._chunks[oldest])} chunks) to cap "
+                    f"in-flight reassembly at {_MAX_PENDING_CHUNKED_EVENTS}"
+                )
+                self._chunks.pop(oldest, None)
+            self._chunks[event_id] = {}
+
+        self._chunks[event_id][data["index"]] = data["chunk"]
         if data["final"]:
-            _chunks = self._chunks.pop(data["id"])
-            self._handle_event(event="".join([_chunks[idx] for idx in sorted(_chunks)]))
+            _chunks = self._chunks.pop(event_id)
+            indices = sorted(_chunks)
+            # `final` only marks the last chunk the server *sent*; it does not
+            # guarantee every earlier chunk *arrived*. Reassembling a gapped
+            # sequence would silently produce a truncated/corrupted payload, so
+            # require a contiguous 0..N range before dispatching.
+            if indices != list(range(len(indices))):
+                self.logger.warning(
+                    f"Discarding incomplete chunked trigger sequence "
+                    f"'{event_id}': expected contiguous indices 0..N, "
+                    f"received {indices}"
+                )
+                return
+            self._handle_event(event="".join([_chunks[idx] for idx in indices]))
 
     def _filters_match(
         self,
