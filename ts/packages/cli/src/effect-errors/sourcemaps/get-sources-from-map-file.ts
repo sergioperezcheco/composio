@@ -4,7 +4,7 @@ import { Path } from '@effect/platform/Path';
 import { Effect, pipe } from 'effect';
 import { type RawSourceMap, SourceMapConsumer } from 'source-map-js';
 
-import { type JsonParsingError, readJsonEffect } from 'effect-errors/dependencies/fs';
+import { readJsonEffect } from 'effect-errors/dependencies/fs';
 
 import type { ErrorLocation } from './get-error-location-from-file-path';
 import { getSourceCode, type SourceCode } from './get-source-code';
@@ -22,29 +22,41 @@ export interface RawErrorLocation extends ErrorLocation {
   name: string;
 }
 
+// Source-map data is optional diagnostic metadata used to enrich a captured
+// error with the original source location. It must never fail the whole capture
+// pipeline: if the adjacent .map file is missing, empty, or malformed, we fall
+// back to the raw compiled location the stack frame already points at. This
+// keeps the primary diagnostic (the error the user actually needs to see)
+// intact instead of replacing it with a JSON parse failure.
+const rawLocationFallback = (name: string, location: ErrorLocation): RawErrorLocation => ({
+  _tag: 'location',
+  name,
+  ...location,
+  filePath: location.filePath.replace(process.cwd(), ''),
+});
+
 export const getSourcesFromMapFile = (
   name: string,
   location: ErrorLocation
-): Effect.Effect<
-  ErrorRelatedSources | RawErrorLocation | undefined,
-  PlatformError | JsonParsingError,
-  FileSystem | Path
-> =>
+): Effect.Effect<ErrorRelatedSources | RawErrorLocation | undefined, PlatformError, FileSystem | Path> =>
   pipe(
     Effect.gen(function* () {
       const fs = yield* FileSystem;
       const path = yield* Path;
       const fileExists = yield* fs.exists(`${location.filePath}.map`);
       if (!fileExists) {
-        return {
-          _tag: 'location' as const,
-          name,
-          ...location,
-          filePath: location.filePath.replace(process.cwd(), ''),
-        };
+        return rawLocationFallback(name, location);
       }
 
-      const data = yield* readJsonEffect<RawSourceMap>(`${location.filePath}.map`);
+      // A present but malformed .map should degrade the same way as a missing
+      // one, rather than surfacing a JsonParsingError that aborts captureErrors.
+      const data = yield* readJsonEffect<RawSourceMap>(`${location.filePath}.map`).pipe(
+        Effect.catchTag('JsonParsingError', () => Effect.succeed(null))
+      );
+      if (data === null) {
+        return rawLocationFallback(name, location);
+      }
+
       const hasNoData = data?.version === undefined || data?.sources === undefined;
       if (hasNoData) {
         return;

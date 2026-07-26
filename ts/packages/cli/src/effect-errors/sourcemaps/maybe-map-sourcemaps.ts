@@ -3,9 +3,7 @@ import type { FileSystem } from '@effect/platform/FileSystem';
 import type { Path } from '@effect/platform/Path';
 import { Effect, Predicate, pipe } from 'effect';
 
-import type { JsonParsingError } from 'effect-errors/dependencies/fs';
 import { stackAtRegex } from 'effect-errors/logic/stack';
-
 import { getErrorRelatedSources } from './get-error-related-sources';
 import type { ErrorRelatedSources, RawErrorLocation } from './get-sources-from-map-file';
 
@@ -25,7 +23,7 @@ export const isRawErrorLocation = (value: MaybeMappedSources): value is RawError
 export const maybeMapSourcemaps = (
   name: string,
   stacktrace: string[]
-): Effect.Effect<MaybeMappedSources[], PlatformError | JsonParsingError, FileSystem | Path> =>
+): Effect.Effect<MaybeMappedSources[], PlatformError, FileSystem | Path> =>
   pipe(
     Effect.forEach(stacktrace, stackLine =>
       Effect.gen(function* () {
